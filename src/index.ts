@@ -8,71 +8,11 @@ import {
   McpError,
   ErrorCode,
 } from "@modelcontextprotocol/sdk/types.js";
-import axios, { AxiosInstance } from 'axios';
-import { readFile } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
-
-// --- Configuration ---
-const TANDOOR_URL = process.env.TANDOOR_URL;
-// check if TANDOOR_API_TOKEN is empty, and if so, copy TANDOOR_API_KEY to TANDOOR_API_TOKEN
-// cline likes to use KEY for the token, but Tandoor uses TOKEN
-const TANDOOR_API_TOKEN = process.env.TANDOOR_API_TOKEN
-  ? process.env.TANDOOR_API_TOKEN
-  : process.env.TANDOOR_API_KEY; 
-
-  if (!TANDOOR_URL) {
-  console.error("[Error] TANDOOR_URL environment variable is required.");
-  process.exit(1);
-}
-if (!TANDOOR_API_TOKEN) {
-  console.error("[Error] TANDOOR_API_TOKEN environment variable is required.");
-  process.exit(1);
-}
+import axios from 'axios';
+import { apiClient, uploadClient, requireArgs, requireNumber, requireString, collectOptional, apiError, setRecipeImage } from './common.js';
+import { extensionTools, handleExtensionTool } from './extensions.js';
 
 // --- Tandoor API Types (Simplified) ---
-interface TandoorFoodInput {
-  id?: number;
-  name: string;
-}
-
-interface TandoorUnitInput {
-  id?: number;
-  name: string;
-}
-
-interface TandoorIngredientInput {
-  food: TandoorFoodInput | null;
-  // Tandoor's Ingredient serializer requires the unit key to be PRESENT but
-  // allows it to be null; omitting it entirely fails with
-  // {"unit":["This field is required."]}. null is how "no unit" is represented.
-  unit: TandoorUnitInput | null;
-  amount: number;
-  note?: string;
-}
-
-// One entry of IngredientParserResponse.ingredients
-// (POST /api/ingredient-parser/post/). food and unit are resolved against the
-// space's existing records, so they come back with real ids.
-interface TandoorParsedIngredient {
-  food: TandoorFoodInput | null;
-  unit: TandoorUnitInput | null;
-  amount: number;
-  note?: string | null;
-  original_text?: string | null;
-}
-
-interface TandoorStepInput {
-  instruction: string;
-  ingredients: TandoorIngredientInput[];
-}
-
-interface TandoorRecipeInput {
-  name: string;
-  description?: string;
-  servings?: number;
-  steps: TandoorStepInput[];
-}
-
 interface TandoorMealType {
     id: number;
     name: string;
@@ -100,89 +40,6 @@ interface TandoorMealPlanInput {
     note?: string;
 }
 
-// --- Axios Instance ---
-const apiClient: AxiosInstance = axios.create({
-  baseURL: TANDOOR_URL,
-  headers: {
-    'Authorization': `Bearer ${TANDOOR_API_TOKEN}`,
-    'Content-Type': 'application/json',
-    'Accept': 'application/json',
-  }
-});
-
-// Separate client for PUT /api/recipe/{id}/image/. That endpoint declares
-// parser_classes=[MultiPartParser] and accepts multipart/form-data ONLY, but
-// apiClient above sets 'Content-Type: application/json' on every request — and
-// axios, seeing a JSON content type, serialises a FormData body to JSON rather
-// than streaming it. Tandoor then answers with an opaque 400 that reads like a
-// validation error but is really a content-type mismatch. This client simply
-// omits the content type so axios emits a real multipart body with a boundary.
-const uploadClient: AxiosInstance = axios.create({
-  baseURL: TANDOOR_URL,
-  headers: {
-    'Authorization': `Bearer ${TANDOOR_API_TOKEN}`,
-    'Accept': 'application/json',
-  }
-});
-
-// --- Helpers shared by the write tools ---
-
-function requireArgs(args: unknown): Record<string, any> {
-  if (!args || typeof args !== 'object' || args === null) {
-    throw new McpError(ErrorCode.InvalidParams, "Invalid arguments object.");
-  }
-  return args as Record<string, any>;
-}
-
-function requireNumber(args: Record<string, any>, key: string): number {
-  if (typeof args[key] !== 'number') {
-    throw new McpError(ErrorCode.InvalidParams, `Missing or invalid required argument: ${key} (number).`);
-  }
-  return args[key] as number;
-}
-
-function requireString(args: Record<string, any>, key: string): string {
-  const value = args[key];
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new McpError(ErrorCode.InvalidParams, `Missing or invalid required argument: ${key} (non-empty string).`);
-  }
-  return value;
-}
-
-// Collect only the fields the caller actually supplied, so a PATCH never blanks
-// a field that simply went unmentioned.
-function collectOptional(args: Record<string, any>, keys: string[]): Record<string, any> {
-  const payload: Record<string, any> = {};
-  for (const key of keys) {
-    if (args[key] !== undefined) payload[key] = args[key];
-  }
-  return payload;
-}
-
-// Mirrors the error shape used by add_shopping_list_item: surface Tandoor's own
-// response body, which is where the useful validation detail lives.
-function apiError(action: string, err: any): McpError {
-  const errorDetail = err.response?.data ? JSON.stringify(err.response.data) : 'No response data';
-  return new McpError(ErrorCode.InternalError, `${action}: ${err.message} - API Response: ${errorDetail}`);
-}
-
-const IMAGE_MIME_TYPES: Record<string, string> = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.bmp': 'image/bmp',
-  '.tif': 'image/tiff',
-  '.tiff': 'image/tiff',
-};
-
-// Shared by set_recipe_image's file_path and file_base64 branches: appends an
-// image buffer to a multipart form under the 'image' field Tandoor expects.
-function appendImageBuffer(form: FormData, buffer: Buffer, fileName: string, mimeType: string): void {
-  form.append('image', new Blob([new Uint8Array(buffer)], { type: mimeType }), fileName);
-  console.error(`[Info] Uploading ${buffer.length} byte(s) from "${fileName}" as ${mimeType}`);
-}
 
 // --- MCP Server Setup ---
 const server = new Server(
@@ -203,22 +60,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
   console.error("[Info] Listing tools");
   return {
     tools: [
-      // --- Existing Tools ---
-      {
-        name: "create_tandoor_recipe",
-        description: "Create a new recipe in Tandoor.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            name: { type: "string", description: "The name of the recipe." },
-            description: { type: "string", description: "Optional description for the recipe." },
-            servings: { type: "number", description: "Optional number of servings." },
-            ingredients_block: { type: "string", description: "A multi-line block of text listing ingredients, one per line (e.g., '1 cup flour\\n2 eggs')." },
-            instructions_block: { type: "string", description: "A multi-line block of text detailing the recipe instructions." },
-          },
-          required: ["name", "ingredients_block", "instructions_block"],
-        },
-      },
+      // Tools defined in extensions.ts.
+      ...extensionTools,
+      // --- Tools defined in this file ---
       {
         name: "create_tandoor_meal_plan",
         description: "Add one or more recipes to the Tandoor meal plan for a specific date and meal type.",
@@ -240,22 +84,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         },
       },
       {
-        name: "get_recipes",
-        description: "Search for recipes in Tandoor based on various criteria.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Search term for recipe names." },
-            keywords: { type: "array", items: { type: "integer" }, description: "Array of Keyword IDs (match ANY)." },
-            foods: { type: "array", items: { type: "integer" }, description: "Array of Food IDs (match ANY)." },
-            rating: { type: "integer", minimum: 0, maximum: 5, description: "Minimum rating (0-5)." },
-            has_image: { type: "boolean", description: "Filter to recipes that have (true) or lack (false) an image. Tandoor exposes no server-side filter for this, so it is applied client-side to the page fetched — raise 'limit' if you are sweeping the whole collection." },
-            limit: { type: "integer", description: "Max number of recipes to return (default: 10).", default: 10 }
-          },
-          required: []
-        },
-      },
-      {
         name: "get_meal_plans",
         description: "Retrieve meal plan entries from Tandoor, optionally filtering by date range and meal type.",
         inputSchema: {
@@ -268,59 +96,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           required: []
         },
       },
-      // --- New Tools ---
-      {
-        name: "get_recipe_details",
-        description: "Retrieve the full details of a specific recipe.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            recipe_id: { type: "integer", description: "The ID of the recipe to retrieve." }
-          },
-          required: ["recipe_id"]
-        },
-      },
       {
         name: "get_meal_types",
         description: "List all available meal types in Tandoor.",
         inputSchema: { type: "object", properties: {}, required: [] } // No input needed
-      },
-      {
-        name: "get_keywords",
-        description: "List or search for keywords.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Optional search term for keyword name." },
-            root: { type: "integer", description: "Optional ID to get first-level children (0 for root)." },
-            tree: { type: "integer", description: "Optional ID to get all children in a tree." }
-          },
-          required: []
-        },
-      },
-      {
-        name: "get_foods",
-        description: "List or search for foods.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Optional search term for food name." },
-            root: { type: "integer", description: "Optional ID to get first-level children (0 for root)." },
-            tree: { type: "integer", description: "Optional ID to get all children in a tree." }
-          },
-          required: []
-        },
-      },
-      {
-        name: "get_units",
-        description: "List or search for units.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string", description: "Optional search term for unit name." }
-          },
-          required: []
-        },
       },
       {
         name: "get_shopping_list",
@@ -611,106 +390,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   console.error(`[Info] Received tool call: ${request.params.name}`);
   try {
+    // Tools defined in extensions.ts (recipe authoring, paging, lookups, cleanup).
+    const extensionResult = await handleExtensionTool(request.params.name, request.params.arguments);
+    if (extensionResult) return extensionResult;
+
     switch (request.params.name) {
-      // --- create_tandoor_recipe ---
-      case "create_tandoor_recipe": {
-        const args = request.params.arguments;
-        if (!args || typeof args !== 'object' || args === null) {
-            throw new McpError(ErrorCode.InvalidParams, "Invalid arguments object.");
-        }
-        const name = args.name as string;
-        const description = args.description as string | undefined;
-        const servings = args.servings as number | undefined;
-        const ingredients_block = args.ingredients_block as string;
-        const instructions_block = args.instructions_block as string;
-
-        if (!name || !ingredients_block || !instructions_block) {
-          throw new McpError(ErrorCode.InvalidParams, "Missing required arguments: name, ingredients_block, instructions_block.");
-        }
-
-        // Ingredient parsing is delegated to Tandoor's own parser
-        // (POST /api/ingredient-parser/post/). It resolves the amount including
-        // fractions ("1/2", "\u00bd") and ranges, matches the unit against the
-        // space's existing units, splits a trailing ", note" off the food name,
-        // and applies the space's food/unit automation rules. The previous
-        // implementation sent the entire line as the food name with a hardcoded
-        // amount of 1 and a unit literally named "unit" — that is what produced
-        // the malformed Food and Unit records this replaces.
-        const ingredientLines = ingredients_block
-          .split('\n')
-          .map(line => line.trim())
-          .filter(line => line.length > 0);
-
-        if (ingredientLines.length === 0) {
-          throw new McpError(ErrorCode.InvalidParams, "ingredients_block contained no non-empty lines.");
-        }
-
-        console.error(`[API] POST /api/ingredient-parser/post/ - Parsing ${ingredientLines.length} ingredient line(s)`);
-        let parsedIngredients: TandoorParsedIngredient[];
-        try {
-          const parseResponse = await apiClient.post('/api/ingredient-parser/post/', { ingredients: ingredientLines });
-          console.error(`[API] POST /api/ingredient-parser/post/ - Status: ${parseResponse.status}`);
-          parsedIngredients = parseResponse.data?.ingredients || [];
-        } catch (err: any) {
-          console.error(`[Error] Failed to parse ingredients:`, err);
-          const errorDetail = err.response?.data ? JSON.stringify(err.response.data) : 'No response data';
-          throw new McpError(ErrorCode.InternalError, `Failed to parse ingredients: ${err.message} - API Response: ${errorDetail}`);
-        }
-
-        // Refuse to build a recipe out of a partial parse rather than silently
-        // dropping or misaligning ingredients.
-        if (parsedIngredients.length !== ingredientLines.length) {
-          throw new McpError(
-            ErrorCode.InternalError,
-            `Ingredient parser returned ${parsedIngredients.length} result(s) for ${ingredientLines.length} line(s); refusing to create a recipe with mismatched ingredients.`
-          );
-        }
-
-        const ingredients: TandoorIngredientInput[] = parsedIngredients.map((parsed) => {
-          const ingredient: TandoorIngredientInput = {
-            // Never fall back to the raw line. A null food is real data (a line
-            // that parses to nothing but a note); a line-as-food-name is not.
-            food: parsed.food ? { id: parsed.food.id, name: parsed.food.name } : null,
-            // Send null when the line named no unit. A missing unit is correct
-            // data, a fabricated one is not — the previous code substituted a
-            // unit literally named "unit" here.
-            unit: parsed.unit ? { id: parsed.unit.id, name: parsed.unit.name } : null,
-            // Tandoor represents "no amount given" as 0 and Ingredient.amount is
-            // non-nullable, so pass the parser's value straight through rather
-            // than defaulting to 1.
-            amount: parsed.amount ?? 0,
-          };
-          const note = parsed.note?.trim();
-          if (note) {
-            ingredient.note = note;
-          }
-          return ingredient;
-        });
-
-        console.error(`[Info] Parsed ${ingredients.length} ingredient(s): ${ingredients.map(i => `${i.amount} ${i.unit?.name ?? ''} ${i.food?.name ?? '?'}`.replace(/\s+/g, ' ').trim()).join(' | ')}`);
-
-        const recipePayload: TandoorRecipeInput = {
-          name: name,
-          description: description,
-          servings: servings,
-          steps: [
-            {
-              instruction: instructions_block,
-              ingredients: ingredients,
-            },
-          ],
-        };
-
-        console.error(`[API] POST /api/recipe/ - Payload: ${JSON.stringify(recipePayload)}`);
-        const response = await apiClient.post('/api/recipe/', recipePayload);
-        console.error(`[API] POST /api/recipe/ - Status: ${response.status}`);
-
-        const newRecipeId = response.data?.id;
-        const successMsg = `Successfully created recipe "${name}" in Tandoor (ID: ${newRecipeId || 'unknown'}).`;
-        console.error(`[Info] ${successMsg}`);
-        return { content: [{ type: "text", text: successMsg }] };
-      }
-
       // --- create_tandoor_meal_plan ---
       case "create_tandoor_meal_plan": {
         const args = request.params.arguments;
@@ -838,96 +522,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return { content: [{ type: "text", text: finalText }] };
       }
 
-      // --- get_recipes ---
-      case "get_recipes": {
-        const args = request.params.arguments;
-        if (!args || typeof args !== 'object' || args === null) {
-          throw new McpError(ErrorCode.InvalidParams, "Invalid arguments object.");
-        }
-        
-        const query = args.query as string | undefined;
-        const keywords = args.keywords as number[] | undefined;
-        const foods = args.foods as number[] | undefined;
-        const rating = args.rating as number | undefined;
-        const hasImage = args.has_image as boolean | undefined;
-        const limit = args.limit as number || 10; // Default to 10 if not provided
-        
-        // Construct query parameters
-        const params: Record<string, string | number> = { page_size: limit };
-        
-        if (query) {
-          params.query = query;
-        }
-        
-        // Build URL with query parameters
-        let url = '/api/recipe/';
-        const queryParams: string[] = [];
-        
-        // Add basic params
-        if (query) queryParams.push(`query=${encodeURIComponent(query)}`);
-        if (rating !== undefined) queryParams.push(`rating=${rating}`);
-        if (limit) queryParams.push(`page_size=${limit}`);
-        
-        // Handle array parameters (keywords, foods)
-        if (keywords && Array.isArray(keywords) && keywords.length > 0) {
-          keywords.forEach(k => queryParams.push(`keywords_or=${k}`));
-        }
-        
-        if (foods && Array.isArray(foods) && foods.length > 0) {
-          foods.forEach(f => queryParams.push(`foods_or=${f}`));
-        }
-        
-        // Add query parameters to URL
-        if (queryParams.length > 0) {
-          url += '?' + queryParams.join('&');
-        }
-        
-        console.error(`[API] GET ${url} - Searching for recipes`);
-        
-        try {
-          const response = await apiClient.get(url);
-          console.error(`[API] GET ${url} - Status: ${response.status}`);
-          
-          const count = response.data.count || 0;
-          let recipes = response.data.results || [];
-          const fetchedCount = recipes.length;
-
-          // Tandoor's recipe list endpoint exposes no has_image filter, so it is
-          // applied here over the page that was fetched. RecipeOverview already
-          // carries the image field, so this needs no per-recipe detail fetch.
-          if (hasImage !== undefined) {
-            recipes = recipes.filter((recipe: any) => Boolean(recipe.image) === hasImage);
-          }
-
-          // Format the results
-          const formattedRecipes = recipes.map((recipe: any) => ({
-            id: recipe.id,
-            name: recipe.name,
-            description: recipe.description || '',
-            rating: recipe.rating || 'Not rated',
-            servings: recipe.servings || 0,
-            image: recipe.image || null,
-            keywords: (recipe.keywords || []).map((k: any) => ({ id: k.id, name: k.label }))
-          }));
-
-          const scopeNote = hasImage === undefined
-            ? `Found ${count} recipes (showing ${formattedRecipes.length})`
-            : `Found ${count} recipes; ${formattedRecipes.length} of the ${fetchedCount} fetched ${hasImage ? 'have' : 'lack'} an image (showing those)`;
-
-          const resultText = formattedRecipes.length > 0
-            ? `${scopeNote}:\n\n${formattedRecipes.map((r: { id: number; name: string; description: string; rating: string; image: string | null }) => 
-                `ID: ${r.id} - ${r.name}${r.description ? '\nDescription: ' + r.description : ''}${r.rating ? '\nRating: ' + r.rating : ''}\nImage: ${r.image || 'none'}`
-              ).join('\n\n')}`
-            : (hasImage === undefined
-                ? 'No recipes found matching the criteria.'
-                : `No recipes found matching the criteria (with has_image=${hasImage}).`);
-            
-          return { content: [{ type: "text", text: resultText }] };
-        } catch (err: any) {
-          console.error(`[Error] Failed to search recipes:`, err);
-          throw new McpError(ErrorCode.InternalError, `Failed to search recipes: ${err.message}`);
-        }
-      }
       
       // --- get_meal_plans ---
       case "get_meal_plans": {
@@ -1007,25 +601,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       }
       
-      // --- get_recipe_details ---
-      case "get_recipe_details": {
-        const args = request.params.arguments;
-        if (!args || typeof args !== 'object' || args === null || typeof args.recipe_id !== 'number') {
-          throw new McpError(ErrorCode.InvalidParams, "Missing or invalid required argument: recipe_id (number).");
-        }
-        const recipeId = args.recipe_id;
-        const url = `/api/recipe/${recipeId}/`;
-        console.error(`[API] GET ${url} - Fetching recipe details`);
-        try {
-          const response = await apiClient.get(url);
-          console.error(`[API] GET ${url} - Status: ${response.status}`);
-          // Return the full recipe data as JSON string
-          return { content: [{ type: "text", text: JSON.stringify(response.data, null, 2) }] };
-        } catch (err: any) {
-          console.error(`[Error] Failed to fetch recipe details for ID ${recipeId}:`, err);
-          throw new McpError(ErrorCode.InternalError, `Failed to fetch recipe details: ${err.message}`);
-        }
-      }
 
       // --- get_meal_types ---
       case "get_meal_types": {
@@ -1045,88 +620,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
       }
 
-      // --- get_keywords ---
-      case "get_keywords": {
-        const args = request.params.arguments || {};
-        const query = args.query as string | undefined;
-        const root = args.root as number | undefined;
-        const tree = args.tree as number | undefined;
-        
-        let url = '/api/keyword/';
-        const queryParams: string[] = [];
-        if (query) queryParams.push(`query=${encodeURIComponent(query)}`);
-        if (root !== undefined) queryParams.push(`root=${root}`);
-        if (tree !== undefined) queryParams.push(`tree=${tree}`);
-        if (queryParams.length > 0) url += '?' + queryParams.join('&');
-
-        console.error(`[API] GET ${url} - Fetching keywords`);
-        try {
-          const response = await apiClient.get(url);
-          console.error(`[API] GET ${url} - Status: ${response.status}`);
-          const keywords = response.data.results || response.data || []; // Handle paginated and non-paginated
-          const resultText = keywords.length > 0
-            ? `Found Keywords:\n${keywords.map((k: any) => `ID: ${k.id} - Name: ${k.name}${k.description ? ' - ' + k.description : ''}`).join('\n')}`
-            : 'No keywords found.';
-          return { content: [{ type: "text", text: resultText }] };
-        } catch (err: any) {
-          console.error(`[Error] Failed to fetch keywords:`, err);
-          throw new McpError(ErrorCode.InternalError, `Failed to fetch keywords: ${err.message}`);
-        }
-      }
-
-      // --- get_foods ---
-      case "get_foods": {
-        const args = request.params.arguments || {};
-        const query = args.query as string | undefined;
-        const root = args.root as number | undefined;
-        const tree = args.tree as number | undefined;
-        
-        let url = '/api/food/';
-        const queryParams: string[] = [];
-        if (query) queryParams.push(`query=${encodeURIComponent(query)}`);
-        if (root !== undefined) queryParams.push(`root=${root}`);
-        if (tree !== undefined) queryParams.push(`tree=${tree}`);
-        if (queryParams.length > 0) url += '?' + queryParams.join('&');
-
-        console.error(`[API] GET ${url} - Fetching foods`);
-        try {
-          const response = await apiClient.get(url);
-          console.error(`[API] GET ${url} - Status: ${response.status}`);
-          const foods = response.data.results || response.data || []; // Handle paginated and non-paginated
-          const resultText = foods.length > 0
-            ? `Found Foods:\n${foods.map((f: any) => `ID: ${f.id} - Name: ${f.name}${f.description ? ' - ' + f.description : ''}`).join('\n')}`
-            : 'No foods found.';
-          return { content: [{ type: "text", text: resultText }] };
-        } catch (err: any) {
-          console.error(`[Error] Failed to fetch foods:`, err);
-          throw new McpError(ErrorCode.InternalError, `Failed to fetch foods: ${err.message}`);
-        }
-      }
-
-      // --- get_units ---
-      case "get_units": {
-        const args = request.params.arguments || {};
-        const query = args.query as string | undefined;
-        
-        let url = '/api/unit/';
-        const queryParams: string[] = [];
-        if (query) queryParams.push(`query=${encodeURIComponent(query)}`);
-        if (queryParams.length > 0) url += '?' + queryParams.join('&');
-
-        console.error(`[API] GET ${url} - Fetching units`);
-        try {
-          const response = await apiClient.get(url);
-          console.error(`[API] GET ${url} - Status: ${response.status}`);
-          const units = response.data.results || response.data || []; // Handle paginated and non-paginated
-          const resultText = units.length > 0
-            ? `Found Units:\n${units.map((u: any) => `ID: ${u.id} - Name: ${u.name}${u.description ? ' - ' + u.description : ''}`).join('\n')}`
-            : 'No units found.';
-          return { content: [{ type: "text", text: resultText }] };
-        } catch (err: any) {
-          console.error(`[Error] Failed to fetch units:`, err);
-          throw new McpError(ErrorCode.InternalError, `Failed to fetch units: ${err.message}`);
-        }
-      }
 
       // --- get_shopping_list ---
       case "get_shopping_list": {
@@ -1501,80 +994,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       case "set_recipe_image": {
         const args = requireArgs(request.params.arguments);
         const recipeId = requireNumber(args, 'recipe_id');
-        const filePath = args.file_path as string | undefined;
-        const imageUrl = args.image_url as string | undefined;
-        const fileBase64 = args.file_base64 as string | undefined;
-
-        // Truthy, not `!== undefined`: some MCP transports normalise an
-        // omitted optional argument to an explicit `null` rather than
-        // dropping the key, and `null !== undefined` would miscount it as
-        // "provided".
-        const providedCount = [filePath, imageUrl, fileBase64].filter((v) => !!v).length;
-        if (providedCount !== 1) {
-          throw new McpError(ErrorCode.InvalidParams, "Provide exactly one of file_path, image_url, or file_base64.");
-        }
-
-        const form = new FormData();
-        if (filePath) {
-          let fileBuffer: Buffer;
-          try {
-            fileBuffer = await readFile(filePath);
-          } catch (err: any) {
-            throw new McpError(ErrorCode.InvalidParams, `Could not read image file "${filePath}": ${err.message}`);
-          }
-          const fileName = basename(filePath);
-          const mimeType = IMAGE_MIME_TYPES[extname(filePath).toLowerCase()] || 'application/octet-stream';
-          appendImageBuffer(form, fileBuffer, fileName, mimeType);
-        } else if (fileBase64) {
-          let fileBuffer: Buffer;
-          try {
-            fileBuffer = Buffer.from(fileBase64, 'base64');
-          } catch (err: any) {
-            throw new McpError(ErrorCode.InvalidParams, `Could not decode file_base64: ${err.message}`);
-          }
-          if (fileBuffer.length === 0) {
-            throw new McpError(ErrorCode.InvalidParams, "file_base64 decoded to zero bytes.");
-          }
-          const mimeType = (args.mime_type as string | undefined) || 'image/png';
-          const extension = Object.entries(IMAGE_MIME_TYPES).find(([, mt]) => mt === mimeType)?.[0] || '.png';
-          appendImageBuffer(form, fileBuffer, `upload${extension}`, mimeType);
-        } else {
-          form.append('image_url', imageUrl as string);
-        }
-
-        const url = `/api/recipe/${recipeId}/image/`;
-        console.error(`[API] PUT ${url} - multipart/form-data (${filePath ? 'file upload' : 'image_url'})`);
-        try {
-          const response = await uploadClient.put(url, form);
-          console.error(`[API] PUT ${url} - Status: ${response.status}`);
-        } catch (err: any) {
-          console.error(`[Error] Failed to set image on recipe ${recipeId}:`, err);
-          if (axios.isAxiosError(err) && err.response?.status === 404) {
-            throw new McpError(ErrorCode.InvalidParams, `Recipe with ID ${recipeId} not found.`);
-          }
-          throw apiError(`Failed to set image on recipe ID ${recipeId}`, err);
-        }
-
-        // Tandoor catches UnidentifiedImageError, MissingSchema and bare
-        // Exception inside the image_url branch, prints them and carries on,
-        // returning 200 with no image attached. A 200 therefore proves nothing —
-        // read the recipe back and check.
-        console.error(`[API] GET /api/recipe/${recipeId}/ - Verifying image actually attached`);
-        let attachedImage: string | null = null;
-        try {
-          const verifyResponse = await apiClient.get(`/api/recipe/${recipeId}/`);
-          attachedImage = verifyResponse.data?.image ?? null;
-        } catch (err: any) {
-          console.error(`[Error] Failed to verify image on recipe ${recipeId}:`, err);
-          throw apiError(`Set image on recipe ID ${recipeId} but could not verify the result`, err);
-        }
-
-        if (!attachedImage) {
-          const failMsg = `Tandoor accepted the request but recipe ID ${recipeId} still has no image. ${imageUrl ? "Tandoor fetches image_url server-side through its SSRF guard and silently swallows fetch/decode failures — a private or LAN URL will fail this way. Try file_path instead." : "The uploaded file may not be a decodable image."}`;
-          console.error(`[Error] ${failMsg}`);
-          throw new McpError(ErrorCode.InternalError, failMsg);
-        }
-
+        const attachedImage = await setRecipeImage(recipeId, {
+          filePath: args.file_path,
+          imageUrl: args.image_url,
+          fileBase64: args.file_base64,
+          mimeType: args.mime_type,
+        });
         const successMsg = `Successfully set image on recipe ID ${recipeId}. Image: ${attachedImage}`;
         console.error(`[Info] ${successMsg}`);
         return { content: [{ type: "text", text: successMsg }] };

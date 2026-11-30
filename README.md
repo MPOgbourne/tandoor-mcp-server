@@ -106,25 +106,96 @@ A Model Context Protocol (MCP) server for interacting with [Tandoor Recipe Manag
 
 ### create_tandoor_recipe
 
-Creates a new recipe in Tandoor.
+Creates a recipe in one call: steps, keywords, times, source URL, image and per-serving nutrition.
 
 **Parameters:**
 - `name` (string, required): The name of the recipe.
-- `description` (string, optional): Description for the recipe.
-- `servings` (number, optional): Number of servings.
-- `ingredients_block` (string, required): A multi-line block of text listing ingredients, one per line.
-- `instructions_block` (string, required): A multi-line block of text detailing the recipe instructions.
+- `steps` (array): Steps in order, each `{name, instruction, time, ingredients}`. Give this **or** the two `*_block` fields.
+- `ingredients_block` / `instructions_block` (string): Single-step form, one ingredient per line.
+- `description`, `servings`, `servings_text`, `working_time`, `waiting_time`, `source_url` (optional).
+- `keywords` (array, optional): Keyword IDs or names. Names match case-insensitively; unknown names are created.
+- `image_path` or `image_url` (string, optional): Image to attach after the recipe is created.
+- `calories`, `protein`, `carbs`, `fat` (number, optional) and `other` (array, optional): Per-serving values, stored as recipe properties (see `set_recipe_properties`).
+- `allow_new` (boolean, default `true`): When `false`, fail and create nothing if any ingredient would add a new food or unit.
+
+**Ingredient entries** (in `steps[].ingredients`, `ingredients_block` and `parse_ingredients`) are one of:
+- a text line, e.g. `"900 g chicken bone broth, 32 oz"` — parsed by Tandoor's own parser;
+- a group header: a line ending in a colon (`"SAUCE:"`) or `{"header": "Sauce"}`;
+- a pre-split ingredient that skips the parser: `{"food": "Garlic", "unit": "tbsp", "amount": 2, "note": "minced"}` (`food`/`unit` take a name or an ID).
+
+Tandoor's parser looks foods and units up case-sensitively and creates one on a miss. This server compares the
+parser's result against the catalogue as it was before the call: a new record that only differs from an existing
+one by case or trailing punctuation (`garlic` vs `Garlic`, `parmesan cheese,` vs `Parmesan Cheese`) is mapped onto
+the existing record and removed again. Records that are genuinely new are listed in the result.
 
 **Example:**
 ```json
 {
-  "name": "Simple Pasta",
-  "description": "A quick and easy pasta dish.",
-  "servings": 2,
-  "ingredients_block": "200g pasta\n2 tbsp olive oil\n1 clove garlic, minced\nSalt and pepper to taste",
-  "instructions_block": "1. Cook pasta according to package instructions.\n2. Heat oil in a pan and add garlic.\n3. Drain pasta and add to the pan.\n4. Season with salt and pepper."
+  "name": "Chicken Soup",
+  "servings": 4,
+  "working_time": 15,
+  "waiting_time": 30,
+  "source_url": "https://example.com/chicken-soup.pdf",
+  "keywords": ["Dinner", "High Protein"],
+  "calories": 410, "protein": 38, "carbs": 22, "fat": 14,
+  "steps": [
+    {"name": "Broth", "instruction": "Simmer the broth with the garlic.", "time": 20,
+     "ingredients": ["900 g chicken bone broth, 32 oz", "2 cloves garlic, minced"]},
+    {"name": "Serve", "instruction": "Top and serve.",
+     "ingredients": ["TOPPING:", "30 g parmesan cheese", {"food": "basil pesto", "unit": "tbsp", "amount": 1}]}
+  ]
 }
 ```
+
+### update_recipe_steps
+
+Replaces all of a recipe's steps (and their ingredients), leaving everything else untouched.
+
+**Parameters:**
+- `recipe_id` (integer, required)
+- `steps` (array, required): Same format as `create_tandoor_recipe`.
+- `allow_new` (boolean, default `true`)
+
+### parse_ingredients
+
+Shows what ingredient lines parse to — amount, unit, food, note — and flags every food or unit that does not exist yet.
+
+**Parameters:**
+- `lines` (array, required): Ingredient entries (see above).
+- `dry_run` (boolean, default `true`): Leave nothing behind. Tandoor's parser creates foods and units while parsing, so a dry run deletes the ones this call created.
+
+### find_food
+
+Looks food names up against every food, returning `exact` (case-insensitive, name or plural) and scored `near` matches.
+
+**Parameters:**
+- `name` (string) or `names` (array of strings): Check a whole recipe's foods in one call.
+- `max_near` (integer, optional, default 8)
+
+### find_duplicate_foods
+
+Read-only report of likely duplicates (case, punctuation, plural, word order, close names) and of names that look like
+parser accidents (`1 teaspoon red pepper flakes`, `basil pesto,`). Each food carries its recipe count.
+
+**Parameters:**
+- `similarity` (number, optional, default 0.85): Threshold for "similar name" groups.
+
+### merge_unit / delete_unit / delete_food
+
+- `merge_unit` (`unit_id`, `target_unit_id`): Repoints every ingredient at the target unit and deletes the source.
+- `delete_unit` (`unit_id`) and `delete_food` (`food_id`): Delete a record no recipe uses. Both refuse when a recipe
+  still uses the record — merge instead.
+
+### set_recipe_properties
+
+Stores per-serving nutrition in Tandoor's recipe properties (the recipe's Properties table; totals scale with servings).
+
+**Parameters:**
+- `recipe_id` (integer, required)
+- `calories`, `protein`, `carbs`, `fat` (number, optional)
+- `other` (array, optional): e.g. `[{"name": "Fiber", "amount": 6, "unit": "g"}]`
+
+Properties not mentioned keep their values; missing property types are created.
 
 ### create_tandoor_meal_plan
 
@@ -152,14 +223,18 @@ Adds one or more recipes to the Tandoor meal plan for a specific date and meal t
 
 ### get_recipes
 
-Search for recipes in Tandoor based on various criteria.
+Searches for recipes. Returns the total count and supports paging.
 
 **Parameters:**
-- `query` (string, optional): Search term to match against recipe names (fuzzy match).
-- `keywords` (array of integers, optional): Array of Keyword IDs. Returns recipes matching ANY of these keywords.
-- `foods` (array of integers, optional): Array of Food IDs. Returns recipes containing ANY of these foods.
-- `rating` (integer, optional): Minimum rating (0-5) the recipe should have.
-- `limit` (integer, optional): Maximum number of recipes to return. Defaults to 10.
+- `query` (string, optional): Fuzzy search term for recipe names.
+- `name_exact` (string, optional): Only recipes whose name equals this, ignoring case.
+- `source_url` (string, optional): Only recipes with this source URL. Tandoor cannot filter on it server-side, so each candidate recipe is fetched; combine with `query` or `keywords` on a large collection.
+- `keywords` (array of integers, optional): Keyword IDs (match ANY).
+- `foods` (array of integers, optional): Food IDs (match ANY).
+- `rating` (integer, optional): Exact rating (0-5).
+- `has_image` (boolean, optional): Client-side filter on the fetched page.
+- `limit` (integer, optional): Recipes per page (default 10, max 100).
+- `page` (integer, optional): Page number (default 1).
 
 **Example:**
 ```json
@@ -191,10 +266,11 @@ Retrieve meal plan entries from Tandoor, optionally filtering by date range and 
 
 ### get_recipe_details
 
-Retrieve the full details of a specific recipe.
+Retrieves a recipe.
 
 **Parameters:**
 - `recipe_id` (integer, required): The ID of the recipe to retrieve.
+- `compact` (boolean, optional, default `false`): Return only steps, ingredients (amount, unit, food id and name, note), keywords, times and nutrition. The full payload nests a complete food record under every ingredient and can be very large.
 
 **Example:**
 ```json
@@ -222,6 +298,9 @@ List or search for keywords.
 - `query` (string, optional): Optional search term for keyword name.
 - `root` (integer, optional): Optional ID to get first-level children (0 for root).
 - `tree` (integer, optional): Optional ID to get all children in a tree.
+- `page` (integer, optional): Page number (default 1).
+- `page_size` (integer, optional): Results per page (default 50, max 200).
+- `all` (boolean, optional): Return every result, following all pages.
 
 **Example:**
 ```json
@@ -238,6 +317,9 @@ List or search for foods.
 - `query` (string, optional): Optional search term for food name.
 - `root` (integer, optional): Optional ID to get first-level children (0 for root).
 - `tree` (integer, optional): Optional ID to get all children in a tree.
+- `page` (integer, optional): Page number (default 1).
+- `page_size` (integer, optional): Results per page (default 50, max 200).
+- `all` (boolean, optional): Return every result, following all pages.
 
 **Example:**
 ```json
@@ -252,6 +334,9 @@ List or search for units.
 
 **Parameters:**
 - `query` (string, optional): Optional search term for unit name.
+- `page` (integer, optional): Page number (default 1).
+- `page_size` (integer, optional): Results per page (default 50, max 200).
+- `all` (boolean, optional): Return every result, following all pages.
 
 **Example:**
 ```json
@@ -337,20 +422,14 @@ Remove an item from the shopping list.
 
 ## Testing
 
-A test script is included to help verify the server functionality without relying on the MCP connection:
-
 ```
-# Set your API token (if not already set in the environment)
-$env:TANDOOR_API_TOKEN = "your-api-token"
-
-# Run the test script
-npm run test
+npm test
 ```
 
-The test script provides a simple menu to:
-1. List available tools
-2. Test creating a recipe
-3. Test adding a recipe to a meal plan
+builds the server and runs it against an in-memory mock of Tandoor's API (`test/mock-tandoor.mjs`). No Tandoor
+instance or API token is needed and nothing real is modified.
+
+`npm run test:live` runs the older interactive script (`test.js`) against the instance in `TANDOOR_URL`.
 
 ## Implementation Notes
 

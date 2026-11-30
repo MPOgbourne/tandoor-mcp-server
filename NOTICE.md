@@ -7,3 +7,7 @@ grant of rights and is all-rights-reserved by its author; this fork is not redis
 and the container image built from it is kept out of public circulation accordingly.
 Changes made here are bug fixes and additional Tandoor API tools, kept as small,
 rebase-friendly diffs against upstream.
+
+This copy is in turn a fork of [lordmuffin/tandoor-mcp-server](https://github.com/lordmuffin/tandoor-mcp-server),
+taken at commit `31b466c`. It adds multi-step recipe authoring, an ingredient-parsing dry run, paging, exact
+lookups, duplicate reports and cleanup tools (`src/extensions.ts`, `src/names.ts`, `src/common.ts`).
